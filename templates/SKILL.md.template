@@ -1,0 +1,258 @@
+---
+name: {{SKILL_NAME}}
+description: {{SKILL_DESC}}
+allowed-tools: Read,Write,Edit,Bash,Agent,Skill
+---
+
+# PR Review
+
+Review pending PRs. Dependency-ordered, architecture-first, no style nits.
+
+Run the FULL process end-to-end without stopping. Never ask "which PR" or "want me to continue" — review ALL pending PRs, show resolved comments, present the summary table. The reviewer iterates afterwards.
+
+## Step 1: Discovery and Ordering
+
+```bash
+{{LIST_CMD}}
+```
+
+Filter out PRs already approved by you:
+
+```bash
+{{FILTER_CMD}} | while read -r pr; do
+  approved=$(gh api "repos/{{REPO}}/pulls/$pr/reviews" --jq '[.[] | select(.user.login == "{{GH_USER}}" and .state == "APPROVED")] | length')
+  if [ "$approved" -eq 0 ]; then echo "$pr"; fi
+done
+```
+
+Only show and review PRs NOT already approved. If all are approved, report that and stop.
+
+Build the dependency graph from the remaining PRs:
+- PRs whose `baseRefName` is another PR's `headRefName` are children — review parents first.
+- Independent PRs (targeting the default branch): smallest first by additions+deletions.
+- Show table: number, title, author, size (+/-), files, dependency note.
+
+## Step 2: Approved PRs Status
+
+PRs already approved that are still open — one-line status each: how long since approval. No threads, no diffs.
+
+```bash
+{{FILTER_CMD}} | while read -r pr; do
+  approved_at=$(gh api "repos/{{REPO}}/pulls/$pr/reviews" --jq '[.[] | select(.user.login == "{{GH_USER}}" and .state == "APPROVED")] | sort_by(.submitted_at) | .[-1].submitted_at')
+  if [ -n "$approved_at" ] && [ "$approved_at" != "null" ]; then echo "$pr $approved_at"; fi
+done
+```
+
+Output:
+```
+## Approved (still open)
+
+| # | Title | Approved | Age |
+|---|-------|----------|-----|
+| 12345 | ... | 2026-08-09 | 3d |
+```
+
+## Step 3: Resolved Comments
+
+For UNAPPROVED PRs only — check resolved comment threads you started and show the code changes that addressed them.
+
+### Process
+
+1. Find unapproved PRs where you have comment threads:
+
+```bash
+for pr in <unapproved_prs>; do
+  has_my_comments=$(gh api "repos/{{REPO}}/pulls/$pr/comments" --jq '[.[] | select(.user.login == "{{GH_USER}}" and .in_reply_to_id == null)] | length')
+  if [ "$has_my_comments" -gt 0 ]; then echo "$pr"; fi
+done
+```
+
+2. Find your thread-starting comments and their replies:
+
+```bash
+gh api "repos/{{REPO}}/pulls/<NUMBER>/comments" --jq '[.[] | {id: .id, author: .user.login, body: .body, in_reply_to_id: .in_reply_to_id, path: .path, line: .line, original_line: .original_line, created_at: .created_at}]'
+```
+
+Group by thread: your comment (`in_reply_to_id` null, author `{{GH_USER}}`) + all replies (`in_reply_to_id` matching that id).
+
+3. Identify addressing commits — pushed AFTER your comments:
+
+```bash
+gh api "repos/{{REPO}}/pulls/<NUMBER>/commits" --jq '.[] | {sha: .sha[0:10], message: .commit.message[0:100], date: .commit.committer.date}'
+```
+
+4. Fetch diff for each addressing commit:
+
+```bash
+gh api "repos/{{REPO}}/commits/<SHA>" -H "Accept: application/vnd.github.diff"
+```
+
+5. Output per thread:
+
+```
+### <N>. "<comment summary>"
+**Ask:** <one-line paraphrase>
+**Fix** (`<sha>`): <what changed>
+<diff snippet>
+```
+
+Only show threads with replies (indicating resolution). Threads with no reply = "awaiting response" (one line, no detail).
+
+## Step 4: Comments Addressed to You
+
+For each unapproved PR, check for unresolved comments or replies needing your attention:
+
+```bash
+gh api repos/{{REPO}}/pulls/<NUMBER>/comments --jq '.[] | select(.user.login != "{{GH_USER}}") | {id: .id, author: .user.login, body: .body, path: .path, line: .line, created_at: .created_at}'
+gh api repos/{{REPO}}/issues/<NUMBER>/comments --jq '.[] | select(.user.login != "{{GH_USER}}") | {id: .id, author: .user.login, body: .body, created_at: .created_at}'
+```
+
+Replies to your previous comments:
+
+```bash
+gh api repos/{{REPO}}/pulls/<NUMBER>/comments --jq '[.[] | {id: .id, in_reply_to_id: .in_reply_to_id, author: .user.login, body: .body}] | map(select(.in_reply_to_id != null)) as $replies | [.[] | select(.author == "{{GH_USER}}") | .id] as $my_ids | $replies | map(select(.in_reply_to_id == ($my_ids[])))'
+```
+
+If found: summarize under **Pending comments** before review output. Flag as: question / addressed change request / open discussion.
+
+## Step 5: Review Each Unapproved PR
+
+```bash
+gh pr view <NUMBER> --json title,body,author,baseRefName,headRefName,state,additions,deletions,changedFiles,labels
+gh pr diff <NUMBER>
+```
+
+Read surrounding code from local checkout or `gh api` when needed.
+
+## Step 6: Analysis (Architecture-First)
+
+Priority order — stop at first blocker before going deeper:
+
+### 6.1 Data Model Scalability
+- New/modified table: entity-agnostic? Must not couple to one entity type.
+- Scales to new resource/task types without schema changes?
+- Test: "adding a new entity type tomorrow — migration or config value?"
+
+### 6.2 Genericity and Reuse
+- Claims generic/shared: trace what a second consumer writes.
+- Flag false generics — shared-path code only one domain can use.
+- Test: "what does adding the next one look like?"
+
+### 6.3 Module Hierarchy Placement
+- Files live at the altitude they serve — shared infra in shared libs, service-specific in the service.
+- Naming too specific for a shared module = reject.
+
+### 6.4 Data From the Data
+- No silent fallbacks when source of truth is dataset or DB.
+- Missing field = raise. Required = required. No hidden defaults.
+
+### 6.5 Contract Boundaries and Wire Formats
+- What crosses service boundaries? (task strings, request schemas, enum values)
+- Trace producers/consumers — breaks in transit?
+- In-flight messages or DB rows carrying old values after renames?
+
+### 6.6 Dependency Chains and Merge Order
+- Each PR in a chain lands independently without breaking builds?
+- Dead code (new libs, no consumers yet) = fine. Broken imports = not.
+- BUILD deps must match imports.
+
+### 6.7 Side-Effects and Fragile Wiring
+- Import-time registration: what if someone forgets the import?
+- Does the build system's dep graph make theoretical fragility moot in practice?
+
+### 6.8 Deploy Order
+- Required field with no default = rollout constraint?
+- Which image rolls first?
+
+### 6.9 Semantic Correctness of Side-Effects
+- Side-effect wired into a flow: trace WHEN it fires relative to business logic.
+- Fires for cases where it makes no semantic sense?
+- Fires redundantly? (inside loop AND after loop exits, covering same items)
+- Test: "for each trigger point, what data does the side-effect get, and does it represent a real event?"
+
+## Step 7: Output Format
+
+### Resolved Comments (first, if any)
+
+```
+## Resolved Comments
+
+### PR #<NUMBER> — <TITLE>
+
+#### 1. "<comment summary>"
+**Ask:** <one-line paraphrase>
+**Fix** (`<sha>`): <description>
+<diff snippet>
+```
+
+### Per-PR review (each unapproved PR)
+
+```
+## PR #<NUMBER> — <TITLE>
+
+**Author:** <login> | **<N> files** | **+<add> / -<del>**
+
+---
+
+### Pending comments
+<comments addressed to you — summarize>
+
+---
+
+### Data Model
+<MANDATORY when PR introduces/modifies table/migration:>
+- Table name, partitioned?, tenant_id?
+- Columns: name | type | constraints
+- Indexes: name, columns, unique?
+- Key semantics: what one row represents, natural key
+- Triggers/special behavior
+
+---
+
+### Overview
+<2-3 sentences: what and why>
+
+---
+
+### Observations
+
+**Good:** <bullets>
+
+**Issues:** <numbered, architectural/structural only, with WHY>
+
+---
+
+### Verdict
+<one line + approve / request changes / approve with suggestions>
+```
+
+## Step 8: Summary Table
+
+**ALWAYS end the full output with this table.** One row per PR reviewed (both approved and unapproved):
+
+```
+## Summary
+
+| # | Title | Author | Size | Verdict | Key Issue |
+|---|-------|--------|------|---------|-----------|
+| 12345 | ... | author | +42/-3 | approve | — |
+| 12346 | ... | author | +120/-80 | changes requested | schema coupled to devices |
+```
+
+Verdict values: `approve`, `approve w/ suggestions`, `changes requested`, `approved (<age>)` for already-approved.
+Key Issue: single phrase or `—` if none.
+
+## What NOT to Review
+
+- Style nits (linters handle it)
+- Test coverage completeness (trust author for golden path)
+- Line-by-line logic (unless architecturally suspect)
+- Comment style or docstrings
+
+## Tone
+
+- Sharp. No filler. No hedging.
+- Structural issues are hard requirements, not suggestions.
+- Flag an issue: state what breaks, what's fragile, blast radius. One sentence.
+- Approve if structure is right, even with minor issues.
+- Never ask what to do next. Complete all PRs, present results, stop.

@@ -1,0 +1,91 @@
+---
+name: deep-review
+description: Run pr-review, then deepdive into major architectural concerns and produce a consolidated summary
+model: opus
+allowed-tools: Read,Write,Edit,Bash,Agent,Skill,WebFetch
+---
+
+# Deep Review
+
+Full PR review pipeline: run the review skill, identify major concerns, deepdive each, then consolidate into a single actionable summary.
+
+Run the FULL process end-to-end without stopping. Never ask "which PR" or "want me to continue."
+
+## Phase 1: Initial Review
+
+Invoke the `/{{SKILL_NAME}}` skill. Let it run to completion. Capture the full output including the summary table, per-PR observations, and verdicts.
+
+## Phase 2: Identify Major Concerns
+
+From the review results, extract every issue flagged under **Issues** across all PRs. Classify each as:
+
+- **Major** — architectural misplacement, data model coupling, broken genericity, deploy-order risk, contract breakage
+- **Minor** — suggestions, naming, non-blocking observations
+
+Only major concerns proceed to Phase 3.
+
+## Phase 3: Deepdive
+
+For each major concern, spawn a subagent (using the Agent tool) to investigate in depth. Each subagent should:
+
+1. Read the specific files and surrounding code involved in the concern
+2. Trace the impact — who consumes this, what breaks if it ships as-is, what does the fix look like
+3. Determine severity: **blocker** (must fix before merge) vs **significant** (should fix, but could merge with follow-up commitment)
+4. Return a structured finding:
+   - PR number and title
+   - Concern (one line)
+   - Evidence (file paths, code snippets, trace of impact)
+   - Severity (blocker / significant)
+   - Suggested fix (concrete, actionable)
+
+Run deepdive agents in parallel when concerns are independent (different PRs or different files).
+
+## Phase 4: Consolidated Summary
+
+Combine all information into a single output with this structure:
+
+```
+# Deep Review Summary
+
+## Critical Findings
+
+<For each blocker-severity finding:>
+### PR #<N> — <concern title>
+**Severity:** blocker
+**Impact:** <what breaks, who's affected>
+**Evidence:** <key file:line references>
+**Fix:** <concrete action>
+
+---
+
+## Significant Findings
+
+<For each significant-severity finding:>
+### PR #<N> — <concern title>
+**Severity:** significant
+**Impact:** <what's fragile or suboptimal>
+**Fix:** <concrete action or follow-up suggestion>
+
+---
+
+## PR Verdicts (Updated)
+
+| # | Title | Author | Size | Initial Verdict | Deep Verdict | Blockers |
+|---|-------|--------|------|-----------------|--------------|----------|
+
+---
+
+## Action Items
+
+<Numbered list of what to do next, ordered by priority:>
+1. Request changes on PR #X — <reason>
+2. Approve PR #Y with comment about <follow-up>
+3. ...
+```
+
+## Rules
+
+- If the initial review finds no major concerns across any PR, skip Phase 3 and report: "No major architectural concerns found. All PRs pass structural review." Then show the summary table as-is.
+- Deepdive agents must read actual code — never speculate from diff alone.
+- Keep the final summary concise. One sentence per finding in the table. Detail lives in the findings sections above.
+- Do not re-review style, tests, or minor issues. Architecture and correctness only.
